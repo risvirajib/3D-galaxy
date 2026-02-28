@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Hand-Controlled 3D Particle Templates (Three.js + MediaPipe)</title>
+  <style>
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #05060a; }
+    #hud {
+      position: fixed; left: 12px; top: 12px;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial;
+      font-size: 12px; line-height: 1.35;
+      color: rgba(255,255,255,.85);
+      background: rgba(0,0,0,.35);
+      border: 1px solid rgba(255,255,255,.12);
+      border-radius: 12px;
+      padding: 10px 12px;
+      backdrop-filter: blur(8px);
+      user-select: none;
+      max-width: 360px;
+    }
+    #hud b { color: #fff; }
+    #video {
+      position: fixed;
+      right: 12px; bottom: 12px;
+      width: 180px; height: 135px;
+      border-radius: 12px;
+      border: 1px solid rgba(255,255,255,.15);
+      opacity: 0.12;
+      transform: scaleX(-1);
+    }
+    canvas { display: block; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.12); }
+  </style>
+
+  <!-- Import map for Three.js modules -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <!-- MediaPipe Hands (UMD) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+</head>
+<body>
+  <div id="hud">
+    <div style="margin-bottom:6px"><b>Hand-Controlled Particle Templates</b></div>
+    <div>Template: <span class="pill" id="tplName">heart</span></div>
+    <div>Expansion: <span class="pill" id="expVal">1.00×</span> &nbsp; Hue: <span class="pill" id="hueVal">0°</span></div>
+    <div style="margin-top:8px">
+      <div>✌️ <b>Pinch</b> (thumb–index) → expand/contract</div>
+      <div>🖐️ <b>Open palm</b> → color cycle</div>
+      <div>↔️ <b>Swipe</b> left/right → switch template</div>
+      <div>✊ <b>Fist</b> → fireworks impulse</div>
+    </div>
+    <div style="margin-top:8px; opacity:.85">
+      Tip: keep your hand ~0.3–1.0m from the camera for stable tracking.
+    </div>
+  </div>
+
+  <video id="video" playsinline></video>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+    // ----------------------------
+    // Basic Three.js setup
+    // ----------------------------
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x05060a, 0.06);
+
+    const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.01, 200);
+    camera.position.set(0, 0.3, 5.2);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.enablePan = false;
+    controls.minDistance = 2.2;
+    controls.maxDistance = 12.0;
+
+    const ambient = new THREE.AmbientLight(0xffffff, 0.2);
+    scene.add(ambient);
+
+    // Subtle background stars
+    {
+      const starGeo = new THREE.BufferGeometry();
+      const starCount = 1200;
+      const pos = new Float32Array(starCount * 3);
+      for (let i = 0; i < starCount; i++) {
+        const r = 80 * Math.random();
+        const th = Math.random() * Math.PI * 2;
+        const ph = Math.acos(THREE.MathUtils.lerp(-1, 1, Math.random()));
+        pos[i*3+0] = r * Math.sin(ph) * Math.cos(th);
+        pos[i*3+1] = r * Math.cos(ph);
+        pos[i*3+2] = r * Math.sin(ph) * Math.sin(th);
+      }
+      starGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      const starMat = new THREE.PointsMaterial({ size: 0.06, transparent: true, opacity: 0.25, depthWrite: false });
+      const stars = new THREE.Points(starGeo, starMat);
+      scene.add(stars);
+    }
+
+    // ----------------------------
+    // Particle system (Points + Shader)
+    // ----------------------------
+    const PARTICLE_COUNT = 28000; // adjust for performance
+    const basePositions = new Float32Array(PARTICLE_COUNT * 3);
+    const velocities    = new Float32Array(PARTICLE_COUNT * 3);
+    const seeds         = new Float32Array(PARTICLE_COUNT);
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute("position", new THREE.BufferAttribute(basePositions, 3));
+    geom.setAttribute("aSeed", new THREE.BufferAttribute(seeds, 1));
+
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      seeds[i] = Math.random();
+      velocities[i*3+0] = (Math.random() - 0.5) * 0.02;
+      velocities[i*3+1] = (Math.random() - 0.5) * 0.02;
+      velocities[i*3+2] = (Math.random() - 0.5) * 0.02;
+    }
+
+    const particleMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uSize: { value: 2.35 },     // base point size
+        uHue:  { value: 0.02 },     // 0..1
+        uSat:  { value: 0.95 },
+        uLum:  { value: 0.60 },
+        uPulse:{ value: 0.0 }       // fireworks impulse
+      },
+      vertexShader: `
+        attribute float aSeed;
+        uniform float uTime;
+        uniform float uSize;
+        uniform float uPulse;
+        varying float vSeed;
+        varying float vDepth;
+
+        void main() {
+          vSeed = aSeed;
+
+          vec3 p = position;
+
+          // subtle organic shimmer
+          float t = uTime * 0.8 + aSeed * 10.0;
+          p += 0.03 * vec3(
+            sin(t*1.7),
+            sin(t*1.3 + 2.0),
+            sin(t*1.9 + 4.0)
+          );
+
+          // fireworks impulse (push outward)
+          p += normalize(p + 0.0001) * uPulse * (0.15 + 0.85 * aSeed);
+
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          vDepth = -mv.z;
+          gl_Position = projectionMatrix * mv;
+
+          // Perspective-correct point size
+          float size = uSize * (1.0 + 1.6 * aSeed);
+          gl_PointSize = size * (300.0 / vDepth);
+        }
+      `,
+      fragmentShader: `
+        precision highp float;
+        uniform float uTime;
+        uniform float uHue;
+        uniform float uSat;
+        uniform float uLum;
+        varying float vSeed;
+        varying float vDepth;
+
+        // hsv -> rgb
+        vec3 hsv2rgb(vec3 c) {
+          vec4 K = vec4(1.0, 2.0/3.0, 1.0/3.0, 3.0);
+          vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+          return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+        }
+
+        void main() {
+          // soft circle sprite
+          vec2 uv = gl_PointCoord * 2.0 - 1.0;
+          float r2 = dot(uv, uv);
+          if (r2 > 1.0) discard;
+
+          float soft = exp(-3.6 * r2);
+          float sparkle = 0.65 + 0.35 * sin(uTime * 2.0 + vSeed * 20.0);
+
+          float hue = fract(uHue + 0.15 * sin(vSeed * 6.2831));
+          vec3 col = hsv2rgb(vec3(hue, uSat, uLum));
+
+          // depth fade (fog-ish)
+          float depthFade = smoothstep(0.0, 16.0, vDepth);
+
+          float alpha = soft * sparkle * depthFade;
+          gl_FragColor = vec4(col * alpha * 1.35, alpha);
+        }
+      `
+    });
+
+    const points = new THREE.Points(geom, particleMat);
+    scene.add(points);
+
+    // ----------------------------
+    // Template generators
+    // ----------------------------
+    const templates = [
+      { key: "heart",     gen: genHeart },
+      { key: "flower",    gen: genFlower },
+      { key: "saturn",    gen: genSaturn },
+      { key: "fireworks", gen: genFireworkShell },
+      { key: "spiral",    gen: genSpiral },
+      { key: "galaxy",    gen: genGalaxy }
+    ];
+    let templateIndex = 0;
+    let templateKey = templates[templateIndex].key;
+
+    // dynamic controls
+    let expansion = 1.0;           // 0.6..3.0
+    let targetExpansion = 1.0;
+    let hue = 0.02;                // 0..1
+    let hueVel = 0.0;
+    let pulse = 0.0;               // fireworks impulse
+
+    const tplNameEl = document.getElementById("tplName");
+    const expValEl  = document.getElementById("expVal");
+    const hueValEl  = document.getElementById("hueVal");
+
+    function applyTemplate(key) {
+      templateKey = key;
+      tplNameEl.textContent = key;
+      // fill basePositions with new shape points
+      const fn = templates.find(t => t.key === key).gen;
+      fn(basePositions, PARTICLE_COUNT);
+      geom.attributes.position.needsUpdate = true;
+
+      // reset velocities for a clean morph
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        velocities[i*3+0] = (Math.random() - 0.5) * 0.02;
+        velocities[i*3+1] = (Math.random() - 0.5) * 0.02;
+        velocities[i*3+2] = (Math.random() - 0.5) * 0.02;
+      }
+    }
+
+    function nextTemplate(dir) {
+      templateIndex = (templateIndex + dir + templates.length) % templates.length;
+      applyTemplate(templates[templateIndex].key);
+      pulse = 0.0;
+    }
+
+    // Initialize
+    applyTemplate(templateKey);
+
+    // ----------------------------
+    // MediaPipe Hands setup
+    // ----------------------------
+    const videoEl = document.getElementById("video");
+
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6
+    });
+
+    // Gesture state
+    let hasHand = false;
+    let lastPalmX = null;
+    let swipeCooldown = 0;
+
+    // Utility: distance between 2 landmarks (normalized coords)
+    function dist2D(a, b) {
+      const dx = a.x - b.x, dy = a.y - b.y;
+      return Math.hypot(dx, dy);
+    }
+
+    // A crude "openness" metric: average tip-to-wrist distances
+    function handOpenness(lm) {
+      const wrist = lm[0];
+      const tips = [4, 8, 12, 16, 20].map(i => lm[i]);
+      let sum = 0;
+      for (const t of tips) sum += dist2D(wrist, t);
+      return sum / tips.length; // ~0.2..0.7 typical
+    }
+
+    // Fireworks trigger: "fist" heuristic based on openness threshold
+    function isFist(openness) {
+      return openness < 0.33;
+    }
+
+    // Open palm: openness threshold
+    function isOpenPalm(openness) {
+      return openness > 0.52;
+    }
+
+    hands.onResults((results) => {
+      const lm = results.multiHandLandmarks?.[0];
+      if (!lm) {
+        hasHand = false;
+        lastPalmX = null;
+        return;
+      }
+      hasHand = true;
+
+      // Palm center approx: average of wrist + MCP joints
+      const palm = {
+        x: (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5,
+        y: (lm[0].y + lm[5].y + lm[9].y + lm[13].y + lm[17].y) / 5
+      };
+
+      // Pinch: thumb tip (4) and index tip (8)
+      const pinch = dist2D(lm[4], lm[8]); // smaller => pinched
+      // Map pinch distance to expansion target (tuned)
+      // Typical pinch range: ~0.02..0.18
+      const pinchNorm = THREE.MathUtils.clamp((pinch - 0.02) / (0.18 - 0.02), 0, 1);
+      targetExpansion = THREE.MathUtils.lerp(2.8, 0.75, pinchNorm); // pinched => bigger, open => smaller
+
+      // Open palm => color cycling
+      const open = handOpenness(lm);
+      if (isOpenPalm(open)) {
+        hueVel = THREE.MathUtils.lerp(hueVel, 0.010, 0.15);
+      } else {
+        hueVel = THREE.MathUtils.lerp(hueVel, 0.002, 0.12);
+      }
+
+      // Fist => impulse (fireworks kick)
+      if (isFist(open)) {
+        pulse = Math.max(pulse, 1.0);
+      }
+
+      // Swipe to switch template
+      if (swipeCooldown <= 0 && lastPalmX !== null) {
+        const dx = palm.x - lastPalmX;
+        // mirrored video; dx sign may feel inverted depending on camera
+        if (dx > 0.07) { nextTemplate(+1); swipeCooldown = 18; }
+        if (dx < -0.07){ nextTemplate(-1); swipeCooldown = 18; }
+      }
+      lastPalmX = palm.x;
+    });
+
+    // Start camera
+    const cam = new Camera(videoEl, {
+      onFrame: async () => { await hands.send({ image: videoEl }); },
+      width: 640,
+      height: 480
+    });
+    cam.start();
+
+    // ----------------------------
+    // Animation + dynamics
+    // ----------------------------
+    const clock = new THREE.Clock();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.033);
+      const t = clock.elapsedTime;
+
+      controls.update();
+
+      // Smoothly follow target expansion
+      expansion = THREE.MathUtils.lerp(expansion, targetExpansion, 1 - Math.pow(0.001, dt));
+      expValEl.textContent = `${expansion.toFixed(2)}×`;
+
+      // Hue progression
+      hue = (hue + hueVel) % 1.0;
+      hueValEl.textContent = `${Math.round(hue * 360)}°`;
+
+      // Fireworks pulse decay
+      pulse = THREE.MathUtils.lerp(pulse, 0.0, 1 - Math.pow(0.0005, dt));
+      particleMat.uniforms.uPulse.value = pulse;
+
+      // Update shader uniforms
+      particleMat.uniforms.uTime.value = t;
+      particleMat.uniforms.uHue.value = hue;
+
+      // Apply simple particle drift + expansion on CPU (keeps code readable)
+      // Positions live in geom.attributes.position.array (basePositions)
+      const arr = geom.attributes.position.array;
+      const drift = hasHand ? 1.0 : 0.55;
+
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const ix = i * 3;
+
+        // Base position (template) with expansion
+        const bx = arr[ix + 0];
+        const by = arr[ix + 1];
+        const bz = arr[ix + 2];
+
+        // Velocity field: small curl-ish motion
+        const s = seeds[i];
+        const fx = Math.sin(t * 0.7 + s * 20.0) * 0.0007;
+        const fy = Math.cos(t * 0.9 + s * 16.0) * 0.0007;
+        const fz = Math.sin(t * 0.8 + s * 12.0) * 0.0007;
+
+        velocities[ix+0] += fx;
+        velocities[ix+1] += fy;
+        velocities[ix+2] += fz;
+
+        // Damping
+        velocities[ix+0] *= 0.985;
+        velocities[ix+1] *= 0.985;
+        velocities[ix+2] *= 0.985;
+
+        // Apply drift around expanded base
+        arr[ix+0] = bx * expansion + velocities[ix+0] * 35.0 * drift;
+        arr[ix+1] = by * expansion + velocities[ix+1] * 35.0 * drift;
+        arr[ix+2] = bz * expansion + velocities[ix+2] * 35.0 * drift;
+      }
+      geom.attributes.position.needsUpdate = true;
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+
+    addEventListener("resize", () => {
+      renderer.setSize(innerWidth, innerHeight);
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+    });
+
+    // ----------------------------
+    // Template implementations
+    // Each fills `positions` with base shape coordinates.
+    // ----------------------------
+    function genHeart(positions, n) {
+      // classic param heart curve (2D) + thickness + slight 3D swirl
+      for (let i = 0; i < n; i++) {
+        const u = Math.random() * Math.PI * 2;
+        // heart curve
+        const x2 = 16 * Math.pow(Math.sin(u), 3);
+        const y2 = 13 * Math.cos(u) - 5 * Math.cos(2*u) - 2 * Math.cos(3*u) - Math.cos(4*u);
+
+        // normalize + add thickness
+        const r = 0.06 + Math.random() * 0.28;
+        const a = Math.random() * Math.PI * 2;
+        const tx = Math.cos(a) * r;
+        const ty = Math.sin(a) * r;
+
+        const x = (x2 / 18) + tx;
+        const y = (y2 / 18) + ty;
+        const z = (Math.random() - 0.5) * 0.35 + 0.25 * Math.sin(u * 2);
+
+        const ix = i * 3;
+        positions[ix+0] = x;
+        positions[ix+1] = y;
+        positions[ix+2] = z;
+      }
+    }
+
+    function genFlower(positions, n) {
+      // polar rose + petal layers
+      const k = 6; // petals
+      for (let i = 0; i < n; i++) {
+        const th = Math.random() * Math.PI * 2;
+        const petal = Math.cos(k * th);
+        const rad = 0.15 + 0.85 * Math.random();
+        const r = (0.18 + 0.62 * petal * petal) * rad;
+
+        const x = r * Math.cos(th);
+        const y = r * Math.sin(th);
+
+        // layers / thickness
+        const layer = (Math.random() - 0.5);
+        const z = layer * (0.55 - 0.35 * rad) + 0.12 * Math.sin(th * 3);
+
+        const ix = i * 3;
+        positions[ix+0] = x;
+        positions[ix+1] = y;
+        positions[ix+2] = z;
+      }
+    }
+
+    function genSaturn(positions, n) {
+      // sphere planet + ring
+      const ringRatio = 0.62; // fraction in ring
+      for (let i = 0; i < n; i++) {
+        const ix = i * 3;
+        if (Math.random() < ringRatio) {
+          // ring
+          const th = Math.random() * Math.PI * 2;
+          const r = THREE.MathUtils.lerp(0.65, 1.25, Math.random());
+          const x = r * Math.cos(th);
+          const z = r * Math.sin(th);
+          const y = (Math.random() - 0.5) * 0.06; // thin ring
+          // tilt ring
+          const tilt = 0.35;
+          positions[ix+0] = x;
+          positions[ix+1] = y * Math.cos(tilt) - z * Math.sin(tilt);
+          positions[ix+2] = y * Math.sin(tilt) + z * Math.cos(tilt);
+        } else {
+          // planet (sphere)
+          const u = Math.random();
+          const v = Math.random();
+          const th = 2 * Math.PI * u;
+          const ph = Math.acos(2*v - 1);
+          const r = 0.45 * Math.cbrt(Math.random());
+          positions[ix+0] = r * Math.sin(ph) * Math.cos(th);
+          positions[ix+1] = r * Math.cos(ph);
+          positions[ix+2] = r * Math.sin(ph) * Math.sin(th);
+        }
+      }
+    }
+
+    function genFireworkShell(positions, n) {
+      // A "pre-burst shell": dense core + sparse sphere
+      for (let i = 0; i < n; i++) {
+        const ix = i * 3;
+        const core = Math.random() < 0.55;
+        if (core) {
+          const r = 0.16 * Math.cbrt(Math.random());
+          const th = Math.random() * Math.PI * 2;
+          const ph = Math.acos(THREE.MathUtils.lerp(-1, 1, Math.random()));
+          positions[ix+0] = r * Math.sin(ph) * Math.cos(th);
+          positions[ix+1] = r * Math.cos(ph);
+          positions[ix+2] = r * Math.sin(ph) * Math.sin(th);
+        } else {
+          const r = THREE.MathUtils.lerp(0.35, 1.1, Math.random());
+          const th = Math.random() * Math.PI * 2;
+          const ph = Math.acos(THREE.MathUtils.lerp(-1, 1, Math.random()));
+          positions[ix+0] = r * Math.sin(ph) * Math.cos(th);
+          positions[ix+1] = r * Math.cos(ph);
+          positions[ix+2] = r * Math.sin(ph) * Math.sin(th);
+        }
+      }
+    }
+
+    function genSpiral(positions, n) {
+      // 3D helix spiral
+      for (let i = 0; i < n; i++) {
+        const ix = i * 3;
+        const u = Math.random();
+        const turns = 7.0;
+        const th = u * Math.PI * 2 * turns;
+        const r = THREE.MathUtils.lerp(0.05, 1.15, Math.pow(u, 0.55));
+        const x = r * Math.cos(th);
+        const y = THREE.MathUtils.lerp(-0.9, 0.9, u) + (Math.random() - 0.5) * 0.08;
+        const z = r * Math.sin(th);
+        positions[ix+0] = x + (Math.random()-0.5)*0.06;
+        positions[ix+1] = y;
+        positions[ix+2] = z + (Math.random()-0.5)*0.06;
+      }
+    }
+
+    function genGalaxy(positions, n) {
+      // simple barred spiral galaxy with bulge
+      const arms = 4;
+      for (let i = 0; i < n; i++) {
+        const ix = i * 3;
+
+        const bulge = Math.random() < 0.35;
+        if (bulge) {
+          const r = 0.25 * Math.cbrt(Math.random());
+          const th = Math.random() * Math.PI * 2;
+          const ph = Math.acos(THREE.MathUtils.lerp(-1, 1, Math.random()));
+          positions[ix+0] = r * Math.sin(ph) * Math.cos(th);
+          positions[ix+1] = r * Math.cos(ph) * 0.6;
+          positions[ix+2] = r * Math.sin(ph) * Math.sin(th);
+        } else {
+          const u = Math.random();
+          const arm = Math.floor(Math.random() * arms);
+          const base = (arm / arms) * Math.PI * 2;
+
+          const r = THREE.MathUtils.lerp(0.25, 1.45, Math.pow(u, 0.65));
+          const twist = r * 2.2;
+          const th = base + twist + (Math.random()-0.5)*0.35;
+
+          positions[ix+0] = r * Math.cos(th) + (Math.random()-0.5)*0.06;
+          positions[ix+2] = r * Math.sin(th) + (Math.random()-0.5)*0.06;
+          positions[ix+1] = (Math.random()-0.5) * THREE.MathUtils.lerp(0.25, 0.05, r / 1.45);
+        }
+      }
+    }
+  </script>
+</body>
+</html>
